@@ -12,13 +12,13 @@
 
 ## 功能
 
-- **批量解密** — 选择来源与输出文件夹，一键批量转换
+- **批量解密** — 选择来源与输出文件夹，一键批量转换，最多同时处理两个文件
 - **Shizuku 访问 `Android/data`** — 免 root 读取被分区存储封锁的应用私有目录（Android 11+ 的痛点）
 - **SAF 兼容** — 没有 Shizuku 时，自动回退到系统文件选择器，照常处理公共目录里的 `.ncm`
 - **元数据保留** — 自动写入 ID3v2.3 (MP3) / VorbisComment (FLAC)，UTF-16 编码正确显示中日韩文字
 - **封面保留** — 内嵌封面图写入音频文件
 - **无损 FLAC** — 仅重写 metadata block 链，音频帧保持逐字节透传，不发生重新编码
-- **可选删除源文件** — 转换后可自动清理原始 `.ncm`
+- **可选删除源文件** — 可自动清理转换成功的原始 `.ncm`，失败的文件会保留
 - **目录记忆** — 自动保留上次填写的输入和输出目录，不用重复填写
 
 ## 下载
@@ -86,6 +86,8 @@ APK 输出：`app/build/outputs/apk/debug/app-debug.apk`
 1. 在 **「或：选择公共目录」** 处点 **「选择」**，选中包含 `.ncm` 的文件夹。
 2. 选择 **输出文件夹**，点 **「开始转换」**。
 
+批量转换最多同时处理两个文件；可能生成同名输出的文件仍按扫描顺序处理。单首歌曲使用流式解密，批量转换的实际速度取决于手机存储和文件夹提供方。
+
 ## 项目结构
 
 ```
@@ -105,7 +107,8 @@ NcmDump/
 │   │   │   ├── FileService.kt        # 运行在 shell 进程的文件服务（读 Android/data）
 │   │   │   └── ShizukuManager.kt     # Shizuku 可用性/授权/绑定生命周期
 │   │   ├── source/
-│   │   │   └── NcmFileSource.kt      # 来源抽象：ShizukuNcmSource / SafNcmSource
+│   │   │   ├── NcmFileSource.kt      # 来源抽象：ShizukuNcmSource / SafNcmSource
+│   │   │   └── SafOutputDirectory.kt # 输出目录索引与同名文件处理
 │   │   ├── MainActivity.kt           # UI 层
 │   │   ├── MainViewModel.kt          # 业务逻辑
 │   │   └── PreferencesManager.kt     # SharedPreferences 持久化
@@ -117,8 +120,8 @@ NcmDump/
 ## 架构要点
 
 - **来源抽象（`NcmFileSource`）**：`ShizukuNcmSource`（基于路径，经 `ParcelFileDescriptor` 读流）与 `SafNcmSource`（基于 `DocumentFile`）实现同一接口，上层逻辑无感知。
-- **输出始终走 SAF `DocumentFile`**：写入公共目录并能被 MediaStore 收录。
-- **解密管线零改动**：`NcmDecryptor` 只消费一个前向 `InputStream`，两种来源给的都是普通 `InputStream`，所以解密/标签代码完全复用。
+- **输出走 SAF**：每批读取一次现有文件名，新增文件时更新索引；提供方不支持时回退到 `DocumentFile` 查找。
+- **共用流式解密**：`NcmDecryptor` 为每首歌预计算 256 字节的循环掩码，用于后续分块异或。Shizuku 和 SAF 两种来源共用解密和标签写入代码。
 
 ## 参与与联系
 

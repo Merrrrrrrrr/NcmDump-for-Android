@@ -13,13 +13,18 @@ import com.ncmdump.app.ncm.TagWriter
 import com.ncmdump.app.source.NcmFile
 import com.ncmdump.app.source.NcmFileSource
 import com.ncmdump.app.source.SafNcmSource
+import com.ncmdump.app.source.SafOutputDirectory
 import com.ncmdump.app.source.ShizukuNcmSource
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import java.util.Locale
 
 class MainViewModel : ViewModel() {
 
@@ -104,10 +109,12 @@ class MainViewModel : ViewModel() {
 
     fun startConversion(context: Context, removeSource: Boolean = false) {
         val state = _uiState.value
+        if (state.isProcessing) return
         val source = ncmSource ?: run {
             _uiState.value = state.copy(statusMessage = "请先选择 NCM 文件来源")
             return
         }
+        val appContext = context.applicationContext
         val outputFolderUri = state.outputFolderUri ?: run {
             _uiState.value = state.copy(statusMessage = "请先选择输出文件夹")
             return
@@ -124,10 +131,11 @@ class MainViewModel : ViewModel() {
                 conversionLog = emptyList()
             )
 
-            val log = mutableListOf<String>()
-
-            val outputDoc = DocumentFile.fromTreeUri(context, Uri.parse(outputFolderUri))
-            if (outputDoc == null || !outputDoc.exists()) {
+            val outputDoc = withContext(Dispatchers.IO) {
+                DocumentFile.fromTreeUri(appContext, Uri.parse(outputFolderUri))
+                    ?.takeIf { it.exists() }
+            }
+            if (outputDoc == null) {
                 _uiState.value = _uiState.value.copy(
                     isProcessing = false,
                     statusMessage = "输出文件夹无法访问，请重新选择"
@@ -154,32 +162,46 @@ class MainViewModel : ViewModel() {
 
             var succeeded = 0
             var failed = 0
-
-            for ((index, file) in ncmFiles.withIndex()) {
-                _uiState.value = _uiState.value.copy(
-                    filesProcessed = index + 1,
-                    progressText = "(${index + 1}/${ncmFiles.size}) ${file.name}"
-                )
-
-                try {
-                    withContext(Dispatchers.IO) {
-                        convertSingleFile(context, file, outputDoc)
+            val log = arrayOfNulls<String>(ncmFiles.size)
+            val output = withContext(Dispatchers.IO) {
+                SafOutputDirectory(appContext.contentResolver, outputDoc)
+            }
+            // Keep potentially colliding outputs in input order. Only the blocking file
+            // operations go to IO; the queue, counters and logs stay on the main thread.
+            val groups = ncmFiles.withIndex().groupBy {
+                it.value.name.dropLast(4).lowercase(Locale.ROOT)
+            }.values
+            val queue = groups.iterator()
+            coroutineScope {
+                repeat(minOf(2, groups.size)) {
+                    launch {
+                        while (queue.hasNext()) {
+                            for ((index, file) in queue.next()) {
+                                try {
+                                    withContext(Dispatchers.IO) {
+                                        convertSingleFile(appContext, file, output)
+                                        ensureActive()
+                                        if (removeSource) file.delete()
+                                    }
+                                    succeeded++
+                                    log[index] = "✓ ${file.name.dropLast(4)}"
+                                } catch (e: CancellationException) {
+                                    throw e
+                                } catch (e: Exception) {
+                                    failed++
+                                    log[index] = "✗ ${file.name} — ${e.message ?: "未知错误"}"
+                                }
+                                val completed = succeeded + failed
+                                _uiState.value = _uiState.value.copy(
+                                    filesProcessed = completed,
+                                    progressText = "已处理 $completed/${ncmFiles.size}：${file.name}",
+                                    filesSucceeded = succeeded,
+                                    filesFailed = failed,
+                                    conversionLog = log.filterNotNull()
+                                )
+                            }
+                        }
                     }
-                    succeeded++
-                    log.add("✓ ${file.name.removeSuffix(".ncm")}")
-                } catch (e: Exception) {
-                    failed++
-                    log.add("✗ ${file.name} — ${e.message ?: "未知错误"}")
-                }
-
-                _uiState.value = _uiState.value.copy(
-                    filesSucceeded = succeeded,
-                    filesFailed = failed,
-                    conversionLog = log.toList()
-                )
-
-                if (removeSource) {
-                    runCatching { file.delete() }
                 }
             }
 
@@ -194,7 +216,7 @@ class MainViewModel : ViewModel() {
     private fun convertSingleFile(
         context: Context,
         ncmFile: NcmFile,
-        outputDir: DocumentFile
+        outputDir: SafOutputDirectory
     ) {
         val fileName = ncmFile.name
         if (!fileName.endsWith(".ncm", ignoreCase = true)) {
@@ -213,33 +235,28 @@ class MainViewModel : ViewModel() {
             val outputFileName = "$baseName.$format"
             val mimeType = if (format == "mp3") "audio/mpeg" else "audio/flac"
 
-            // 删除同名旧文件（DocumentFile 不会自动覆盖）
-            outputDir.findFile(outputFileName)?.delete()
-
-            val outputFile = outputDir.createFile(mimeType, outputFileName)
-                ?: throw NcmException("无法创建输出文件：$outputFileName")
-
-            val outputStream = context.contentResolver.openOutputStream(outputFile.uri)
-                ?: throw NcmException("无法写入输出文件")
-
             // 准备元数据和封面
             val meta = decryptor.parseMetadata()
             val image = decryptor.imageData
             val imageMime = decryptor.imageMimeType()
 
-            outputStream.use { out ->
-                if (format == "mp3") {
-                    // MP3：先写 ID3v2 标签（含封面），再写音频帧
-                    val id3 = TagWriter.buildMp3Id3Tag(meta, image, imageMime)
-                    if (id3.isNotEmpty()) out.write(id3)
-                    decryptor.decryptRemaining(it, out)
-                } else {
-                    // FLAC：用注入流，在 metadata 区插入 VORBIS_COMMENT + PICTURE
-                    val blocks = TagWriter.buildFlacBlocks(meta, image, imageMime)
-                    val injecting = FlacTagInjectingStream(out, blocks.vorbisComment, blocks.picture)
-                    decryptor.decryptRemaining(it, injecting)
-                    injecting.finish()
-                    injecting.flush()
+            outputDir.writeFile(outputFileName, mimeType) { uri ->
+                val outputStream = context.contentResolver.openOutputStream(uri)
+                    ?: throw NcmException("无法写入输出文件")
+                outputStream.use { out ->
+                    if (format == "mp3") {
+                        // MP3：先写 ID3v2 标签（含封面），再写音频帧
+                        val id3 = TagWriter.buildMp3Id3Tag(meta, image, imageMime)
+                        if (id3.isNotEmpty()) out.write(id3)
+                        decryptor.decryptRemaining(it, out)
+                    } else {
+                        // FLAC：用注入流，在 metadata 区插入 VORBIS_COMMENT + PICTURE
+                        val blocks = TagWriter.buildFlacBlocks(meta, image, imageMime)
+                        val injecting = FlacTagInjectingStream(out, blocks.vorbisComment, blocks.picture)
+                        decryptor.decryptRemaining(it, injecting)
+                        injecting.finish()
+                        injecting.flush()
+                    }
                 }
             }
         }

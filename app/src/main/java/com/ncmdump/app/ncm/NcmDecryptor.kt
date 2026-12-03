@@ -22,6 +22,7 @@ import java.io.OutputStream
 class NcmDecryptor {
 
     companion object {
+        private const val AUDIO_BUFFER_SIZE = 128 * 1024
         private val CORE_KEY = byteArrayOf(
             0x68, 0x7A, 0x48, 0x52, 0x41, 0x6D, 0x73, 0x6F,
             0x35, 0x6B, 0x49, 0x6E, 0x62, 0x61, 0x78, 0x57
@@ -40,7 +41,7 @@ class NcmDecryptor {
     var imageData: ByteArray? = null
         private set
 
-    private val keyBox = IntArray(256)
+    private val audioMask = ByteArray(256)
 
     // Bytes peeked by probeFormat (already decrypted), to be written first by decryptRemaining
     private var pendingDecrypted: ByteArray = ByteArray(0)
@@ -66,7 +67,7 @@ class NcmDecryptor {
         for (i in keyData.indices) keyData[i] = (keyData[i].toInt() xor 0x64).toByte()
         val decryptedKey = AesEcb.decrypt(CORE_KEY, keyData)
         // First 17 bytes = "neteasecloudmusic", rest is the RC4 seed
-        buildKeyBox(decryptedKey, 17, decryptedKey.size - 17)
+        buildAudioMask(decryptedKey, 17, decryptedKey.size - 17)
 
         // --- Metadata ---
         val metaLen = readUint32Le(stream)
@@ -105,14 +106,13 @@ class NcmDecryptor {
      */
     fun probeFormat(stream: InputStream): String {
         val probe = ByteArray(16)
-        val n = stream.read(probe).coerceAtLeast(0)
-
-        for (i in 0 until n) {
-            val j = (i + 1) and 0xFF
-            val ki = keyBox[j]
-            val kj = keyBox[(ki + j) and 0xFF]
-            probe[i] = (probe[i].toInt() xor keyBox[(ki + kj) and 0xFF]).toByte()
+        var n = 0
+        while (n < probe.size) {
+            val read = stream.read(probe, n, probe.size - n)
+            if (read <= 0) break
+            n += read
         }
+        xorAudio(probe, n, 0)
 
         pendingDecrypted = probe
         pendingCount = n
@@ -135,21 +135,15 @@ class NcmDecryptor {
         }
 
         // Continue decryption; XOR index continues from pendingCount
-        val buffer = ByteArray(0x8000)
-        var offset = pendingCount
+        val buffer = ByteArray(AUDIO_BUFFER_SIZE)
+        var phase = pendingCount
 
         while (true) {
             val n = stream.read(buffer)
             if (n <= 0) break
-            for (i in 0 until n) {
-                val absI = offset + i
-                val j = (absI + 1) and 0xFF
-                val ki = keyBox[j]
-                val kj = keyBox[(ki + j) and 0xFF]
-                buffer[i] = (buffer[i].toInt() xor keyBox[(ki + kj) and 0xFF]).toByte()
-            }
+            xorAudio(buffer, n, phase)
             output.write(buffer, 0, n)
-            offset += n
+            phase = (phase + n) and 0xFF
         }
         output.flush()
     }
@@ -185,10 +179,10 @@ class NcmDecryptor {
     }
 
     /**
-     * Build the RC4-like key box from [key] starting at [keyOffset] for [keyLen] bytes.
+     * The key box is constant during audio decryption, so its XOR mask repeats every 256 bytes.
      */
-    private fun buildKeyBox(key: ByteArray, keyOffset: Int, keyLen: Int) {
-        for (i in 0 until 256) keyBox[i] = i
+    private fun buildAudioMask(key: ByteArray, keyOffset: Int, keyLen: Int) {
+        val keyBox = IntArray(256) { it }
         var c: Int
         var lastByte = 0
         var kOff = 0
@@ -199,6 +193,19 @@ class NcmDecryptor {
             keyBox[i] = keyBox[c]
             keyBox[c] = swap
             lastByte = c
+        }
+        for (i in audioMask.indices) {
+            val j = (i + 1) and 0xFF
+            val ki = keyBox[j]
+            val kj = keyBox[(ki + j) and 0xFF]
+            audioMask[i] = keyBox[(ki + kj) and 0xFF].toByte()
+        }
+    }
+
+    private fun xorAudio(buffer: ByteArray, count: Int, phase: Int) {
+        val mask = audioMask
+        for (i in 0 until count) {
+            buffer[i] = (buffer[i].toInt() xor mask[(phase + i) and 0xFF].toInt()).toByte()
         }
     }
 
